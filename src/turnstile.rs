@@ -21,11 +21,9 @@ pub struct TurnstileConfig {
     pub site_key: String,
     /// 密钥（保密，只用于服务端 siteverify 和 cookie 签名）
     pub secret_key: String,
-    /// 受保护的 host，精确匹配，不支持通配
-    pub hosts: Vec<String>,
-    /// 绕过条件：命中则不弹挑战页（监控探针、API、长连接、已知客户端等）。
-    /// 直接复用规则引擎的 MatchRule，支持 IP / 网段(CIDR) / UA / 协议 / 参数 / Cookie / 标头。
-    pub bypass: Vec<BypassRule>,
+    /// 受保护的 host（精确匹配，不支持通配），每个 host 带自己的绕过条件。
+    /// 绕过是"某个 host 的例外"，不该泼到别的 host 上。
+    pub hosts: Vec<ProtectedHost>,
     /// 通过后 cookie 有效期（秒），默认 24 小时
     pub cookie_ttl_secs: u64,
 }
@@ -37,9 +35,23 @@ impl Default for TurnstileConfig {
             site_key: String::new(),
             secret_key: String::new(),
             hosts: Vec::new(),
-            bypass: Vec::new(),
             cookie_ttl_secs: 86_400,
         }
+    }
+}
+
+/// 一个受保护的 host 及其专属的绕过条件。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProtectedHost {
+    pub host: String,
+    /// 只对这个 host 生效的绕过条件（别的 host 不受影响）
+    pub bypass: Vec<BypassRule>,
+}
+
+impl Default for ProtectedHost {
+    fn default() -> Self {
+        Self { host: String::new(), bypass: Vec::new() }
     }
 }
 
@@ -48,9 +60,6 @@ impl Default for TurnstileConfig {
 #[serde(default)]
 pub struct BypassRule {
     pub note: String,
-    /// 空 = 全局（所有受保护 host 适用）；非空 = 只对这一个 host 生效。
-    /// 用它可以做到"status 站的监控探针绕过，别的站不受影响"。
-    pub host: String,
     pub match_mode: crate::rules::MatchMode,
     pub matches: Vec<crate::rules::MatchRule>,
 }
@@ -59,7 +68,6 @@ impl Default for BypassRule {
     fn default() -> Self {
         Self {
             note: String::new(),
-            host: String::new(),
             match_mode: crate::rules::MatchMode::All,
             matches: Vec::new(),
         }
@@ -67,13 +75,13 @@ impl Default for BypassRule {
 }
 
 /// 请求是否命中某条绕过条件（命中就跳过旋转门）。
-pub fn bypassed(cfg: &TurnstileConfig, f: &crate::rules::ReqFacts<'_>) -> bool {
-    cfg.bypass.iter().any(|b| {
+pub fn bypassed(cfg: &TurnstileConfig, host: &str, f: &crate::rules::ReqFacts<'_>) -> bool {
+    // 只查这个 host 自己的绕过条件，天然不会影响别的 host
+    let Some(entry) = cfg.hosts.iter().find(|h| h.host.trim().eq_ignore_ascii_case(host.trim())) else {
+        return false;
+    };
+    entry.bypass.iter().any(|b| {
         if b.matches.is_empty() {
-            return false;
-        }
-        // host 非空时只对这一个 host 生效（不区分大小写）；空则全局
-        if !b.host.trim().is_empty() && !b.host.trim().eq_ignore_ascii_case(f.host) {
             return false;
         }
         match b.match_mode {
@@ -91,7 +99,7 @@ pub fn host_protected(cfg: &TurnstileConfig, host: &str) -> bool {
         && cfg
             .hosts
             .iter()
-            .any(|h| h.trim().eq_ignore_ascii_case(host.trim()))
+            .any(|h| h.host.trim().eq_ignore_ascii_case(host.trim()))
 }
 
 /// cookie 是否有效（签名 + 未过期）。
@@ -245,8 +253,7 @@ mod tests {
             enabled: true,
             site_key: "site".into(),
             secret_key: "secret".into(),
-            hosts: vec!["status.zakoflare.com".into()],
-            bypass: Vec::new(),
+            hosts: vec![ProtectedHost { host: "status.zakoflare.com".into(), bypass: Vec::new() }],
             cookie_ttl_secs: 3600,
         }
     }

@@ -500,7 +500,7 @@ pub async fn handle(
             client_ip: &ip_str,
             headers: &parts.headers,
         };
-        let ts_bypass = crate::turnstile::bypassed(&cfg.turnstile, &ts_facts);
+        let ts_bypass = crate::turnstile::bypassed(&cfg.turnstile, &host_str, &ts_facts);
         if !ts_bypass {
         let raw = cookie_value(&parts.headers, crate::turnstile::COOKIE_NAME);
         let passed = crate::turnstile::cookie_valid(

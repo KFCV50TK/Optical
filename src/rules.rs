@@ -40,6 +40,8 @@ pub enum MatchKind {
     Method,
     /// Cookie
     Cookie,
+    /// User-Agent（等价 Header: user-agent，但免去每次填键名——前端有 "UA" 选项）
+    Ua,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,6 +381,7 @@ pub fn one_match(m: &MatchRule, f: &ReqFacts<'_>) -> bool {
         MatchKind::Ext => f.ext().to_string(),
         MatchKind::Filename => f.filename().to_string(),
         MatchKind::Header => f.header(&m.name),
+        MatchKind::Ua => f.header("user-agent"),
         MatchKind::Scheme => f.scheme.to_string(),
         MatchKind::ClientIp => f.client_ip.to_string(),
         MatchKind::Method => f.method.to_string(),
