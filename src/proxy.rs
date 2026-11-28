@@ -483,6 +483,64 @@ pub async fn handle(
         (None, incoming.boxed())
     };
 
+    // ---- Cloudflare Turnstile（旋转门）----
+    // 按 host 精确拦截，优先级高于 WAF/规则：没通过验证的请求根本不该进入后续链路。
+    // 这也是"全局配置里不新增规则"的原因——它不属于规则引擎。
+    if crate::turnstile::host_protected(&cfg.turnstile, &host_str) {
+        let raw = cookie_value(&parts.headers, crate::turnstile::COOKIE_NAME);
+        let passed = crate::turnstile::cookie_valid(
+            &cfg.turnstile, &host_str, &raw, crate::storage::now_ms(),
+        );
+        if !passed {
+            // 验证回调：前端拿到 token 后 POST 到这里
+            if path == "/__turnstile__" && parts.method == Method::POST {
+                let tok = body_bytes
+                    .as_deref()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+                    .and_then(|v| v.get("token").and_then(|t| t.as_str()).map(str::to_owned));
+                let ok = match &tok {
+                    Some(t) => crate::turnstile::verify(&cfg.turnstile, t, &ip_str).await,
+                    None => false,
+                };
+                if ok {
+                    let val = crate::turnstile::issue_cookie(
+                        &cfg.turnstile, &host_str, crate::storage::now_ms(),
+                    );
+                    let ck = format!(
+                        "{}={}; Path=/; Max-Age={}; SameSite=Lax; HttpOnly",
+                        crate::turnstile::COOKIE_NAME, val, cfg.turnstile.cookie_ttl_secs,
+                    );
+                    let next = query.as_ref().map(|q| format!("{path}?{q}")).unwrap_or_else(|| path.clone());
+                    let payload = serde_json::json!({"ok": true, "next": next}).to_string();
+                    let mut resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .header(http::header::CACHE_CONTROL, "no-store")
+                        .body(Full::new(Bytes::from(payload)).map_err(|never| match never {}).boxed())
+                        .unwrap_or_else(|_| error_response(&state, &cfg, StatusCode::INTERNAL_SERVER_ERROR, "验证响应构造失败", None));
+                    if let Ok(v) = HeaderValue::from_str(&ck) {
+                        resp.headers_mut().insert(http::header::SET_COOKIE, v);
+                    }
+                    return resp;
+                }
+                return Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from("{\"ok\":false}")).map_err(|never| match never {}).boxed())
+                    .unwrap_or_else(|_| error_response(&state, &cfg, StatusCode::FORBIDDEN, "验证未通过", None));
+            }
+            // 挑战页
+            let next = query.as_ref().map(|q| format!("{path}?{q}")).unwrap_or_else(|| path.clone());
+            let html = crate::turnstile::challenge_page(&cfg.turnstile, &host_str, &next);
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/html; charset=utf-8")
+                .header(http::header::CACHE_CONTROL, "no-store")
+                .body(Full::new(Bytes::from(html)).map_err(|never| match never {}).boxed())
+                .unwrap_or_else(|_| error_response(&state, &cfg, StatusCode::INTERNAL_SERVER_ERROR, "挑战页构造失败", None));
+        }
+    }
+
     // ---- WAF ----
     if cfg.waf.enabled {
         let identity = jwt_identity(&parts.headers).unwrap_or_else(|| ip_str.clone());
@@ -1518,6 +1576,17 @@ async fn websocket_tunnel(
 }
 
 // ---------------- 头处理 ----------------
+
+fn cookie_value(h: &http::HeaderMap, name: &str) -> String {
+    let raw = h.get(http::header::COOKIE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    for part in raw.split(';') {
+        let mut kv = part.splitn(2, '=');
+        if kv.next().unwrap_or("").trim().eq_ignore_ascii_case(name) {
+            return kv.next().unwrap_or("").trim().to_string();
+        }
+    }
+    String::new()
+}
 
 fn is_websocket_upgrade(h: &http::HeaderMap) -> bool {
     let up = h

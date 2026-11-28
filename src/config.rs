@@ -59,6 +59,9 @@ pub struct Config {
     pub ip_filter: crate::ipfilter::IpFilterConfig,
     /// 外观：主题色、图表样式、背景与图标
     pub appearance: crate::appearance::AppearanceConfig,
+    /// Cloudflare Turnstile（旋转门）人机验证
+    #[serde(default)]
+    pub turnstile: crate::turnstile::TurnstileConfig,
     /// 响应压缩：gzip / brotli
     pub compression: CompressionConfig,
     /// 交付形态（WebUI / WebSocket 开关）

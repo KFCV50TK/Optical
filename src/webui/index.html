@@ -1540,7 +1540,7 @@
       "cfg.maintenance.enabled":"定期维护",
       "cfg.maintenance.interval_secs":"维护间隔（秒）",
       "cfg.max_failed_attempts":"最大失败次数",
-      "cfg.metrics.enabled":"启用统计与分析（关闭可显著降低 CPU/内存开销）","cfg.metrics.sample_interval_ms":"采样间隔（毫秒）",
+      "cf.turnstile":"Cloudflare 旋转门","cf.ts.hosts":"受保护 host（每行一个，精确匹配，不支持通配）","cf.ts.ttl":"Cookie 有效期（秒）","cf.ts.save":"保存旋转门配置","cf.ts.saved":"旋转门配置已保存","cfg.metrics.enabled":"启用统计与分析（关闭可显著降低 CPU/内存开销）","cfg.metrics.sample_interval_ms":"采样间隔（毫秒）",
       "cfg.metrics.top_n":"Top N",
       "cfg.otpauth_URI":"otpauth 链接",
       "cfg.paths.audit_file":"审计日志文件",
@@ -1693,7 +1693,7 @@
       "ov.pie.cache":"缓存命中","ov.sys":"系统占用","ov.sys.hint":"本进程",
       "ov.sys.mem":"内存","ov.sys.cpu":"CPU","ov.sys.threads":"线程","ov.sys.up":"运行时长",
       "an.tile.req":"请求数","an.tile.bw":"带宽峰值","an.tile.cache":"缓存命中率","an.tile.waf":"WAF 拦截",
-      "rl.and":"全部满足（AND）","rl.or":"任一满足（OR）","rl.else":"否则（else）","an.disabled":"统计与分析已在配置中关闭（metrics.enabled = false）","an.lat":"延迟分位","an.lat.hint":"整段时间窗内所有请求（不受维度/筛选影响）","lat.p50":"P50","lat.p90":"P90","lat.p99":"P99","lat.p999":"P999","an.cards":"排行榜","an.more":"查看更多","an.click":"点左侧指标切换曲线",
+      "rl.combine":"组合方式","rl.and":"全部满足（AND）","rl.or":"任一满足（OR）","rl.else":"否则（else）","an.disabled":"统计与分析已在配置中关闭（metrics.enabled = false）","an.lat":"延迟分位","an.lat.hint":"整段时间窗内所有请求（不受维度/筛选影响）","lat.p50":"P50","lat.p90":"P90","lat.p99":"P99","lat.p999":"P999","an.cards":"排行榜","an.more":"查看更多","an.click":"点左侧指标切换曲线",
       "rl.title":"自定义规则","rl.add":"+ 新建规则","rl.save":"保存规则",
       "rl.hint":"按域名/路径/请求头这些特征改变网关行为。从上往下看，命中的规则会叠加，越靠下优先级越高。",
       "rl.order":"生效顺序：先过 WAF，再执行能直接给结果的规则（鉴权、强制 HTTPS、跳转、自定义返回、上传上限、WS 开关），然后才是选路、缓存、回源改写、响应头。安全检查在前，所以规则绕不过 WAF。",
@@ -1908,7 +1908,7 @@
       "cfg.maintenance.enabled":"Periodic maintenance",
       "cfg.maintenance.interval_secs":"Maintenance interval (secs)",
       "cfg.max_failed_attempts":"Max failed attempts",
-      "cfg.metrics.enabled":"Enable stats & analytics (turn off to cut CPU/memory cost)","cfg.metrics.sample_interval_ms":"Sampling interval (ms)",
+      "cf.turnstile":"Cloudflare Turnstile","cf.ts.hosts":"Protected hosts (one per line, exact match, no wildcards)","cf.ts.ttl":"Cookie TTL (secs)","cf.ts.save":"Save Turnstile","cf.ts.saved":"Turnstile saved","cfg.metrics.enabled":"Enable stats & analytics (turn off to cut CPU/memory cost)","cfg.metrics.sample_interval_ms":"Sampling interval (ms)",
       "cfg.metrics.top_n":"Top N",
       "cfg.otpauth_URI":"otpauth URI",
       "cfg.paths.audit_file":"Audit file",
@@ -2061,7 +2061,7 @@
       "ov.pie.cache":"Cache","ov.sys":"Process","ov.sys.hint":"this process",
       "ov.sys.mem":"Memory","ov.sys.cpu":"CPU","ov.sys.threads":"Threads","ov.sys.up":"Uptime",
       "an.tile.req":"Requests","an.tile.bw":"Peak rate","an.tile.cache":"Cache hit","an.tile.waf":"WAF blocks",
-      "rl.and":"All (AND)","rl.or":"Any (OR)","rl.else":"Else","an.disabled":"Stats & analytics disabled (metrics.enabled = false)","an.lat":"Latency percentiles","an.lat.hint":"All requests in the window (independent of dimension/filter)","lat.p50":"P50","lat.p90":"P90","lat.p99":"P99","lat.p999":"P999","an.cards":"Leaderboards","an.more":"More","an.click":"Click a tile to switch the chart",
+      "rl.combine":"Combine","rl.and":"All (AND)","rl.or":"Any (OR)","rl.else":"Else","an.disabled":"Stats & analytics disabled (metrics.enabled = false)","an.lat":"Latency percentiles","an.lat.hint":"All requests in the window (independent of dimension/filter)","lat.p50":"P50","lat.p90":"P90","lat.p99":"P99","lat.p999":"P999","an.cards":"Leaderboards","an.more":"More","an.click":"Click a tile to switch the chart",
       "rl.title":"Custom rules","rl.add":"+ New rule","rl.save":"Save rules",
       "rl.hint":"Rewrite gateway behaviour by request traits. Rules are evaluated top-down; all matches merge, later ones win.",
       "rl.order":"Order: WAF → short-circuit actions (auth / force HTTPS / redirect / custom response / upload cap / WS) → routing → cache → origin rewrite → response headers.",
@@ -3935,10 +3935,11 @@
       '</div>'+
       '<div class="rule-sec"><div class="rule-label">'+esc(t("rl.when"))+'</div>'+matches+
         '<div style="display:flex;align-items:center;gap:8px;margin-top:6px">'+
-          '<select data-ri="'+i+'" data-path="match_mode" data-type="text">'+
-            '<option value="all"'+((r.match_mode||"all")==="all"?" selected":"")+'>'+esc(t("rl.and"))+'</option>'+
-            '<option value="any"'+(r.match_mode==="any"?" selected":"")+'>'+esc(t("rl.or"))+'</option>'+
-          '</select>'+
+          '<label class="af" style="width:auto"><span>'+esc(t("rl.combine"))+'</span>'+
+            '<select data-ri="'+i+'" data-path="match_mode" data-type="text">'+
+              '<option value="all"'+((r.match_mode||"all")==="all"?" selected":"")+'>'+esc(t("rl.and"))+'</option>'+
+              '<option value="any"'+(r.match_mode==="any"?" selected":"")+'>'+esc(t("rl.or"))+'</option>'+
+            '</select></label>'+
           '<button class="btn btn-sm" data-act="add-match" data-ri="'+i+'">+ '+esc(t("rl.add.cond"))+'</button>'+
         '</div></div>'+
       '<div class="rule-sec"><div class="rule-label">'+esc(t("rl.then"))+'</div>'+

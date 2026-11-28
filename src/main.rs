@@ -24,6 +24,7 @@ mod history;
 mod ipfilter;
 mod limits;
 mod proxy;
+mod turnstile;
 mod route;
 mod rules;
 mod sites;
