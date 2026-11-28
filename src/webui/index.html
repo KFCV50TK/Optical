@@ -2312,7 +2312,28 @@
     if (vars) Object.keys(vars).forEach(function(v){ out = out.split("{"+v+"}").join(vars[v]); });
     return out;
   }
-  function $(id){ return document.getElementById(id); }
+  // 缺失元素的兜底：addEventListener / value / classList 这些在 null 上会直接抛
+  // TypeError 把整页初始化打断（控制台就卡在"加载中"）。返回一个"什么都接受"的
+  // 假元素，并把缺失的 id 用 warn 打出来——页面能用，问题也不至于石沉大海。
+  var SAFE_EL = {
+    value:"", checked:false, textContent:"", innerHTML:"", className:"", disabled:false,
+    classList:{add:function(){},remove:function(){},toggle:function(){},contains:function(){return false;}},
+    style:{setProperty:function(){},removeProperty:function(){}},
+    addEventListener:function(){}, removeEventListener:function(){},
+    appendChild:function(){}, remove:function(){}, removeChild:function(){},
+    querySelector:function(){return null;}, querySelectorAll:function(){return [];},
+    closest:function(){return null;}, setAttribute:function(){}, getAttribute:function(){return null;},
+    focus:function(){}, blur:function(){}, click:function(){},
+    getBoundingClientRect:function(){return {top:0,left:0,width:0,height:0};},
+    children:[], options:[], files:[], dataset:{}, selectedIndex:0
+  };
+  var _missingSeen = {};
+  function $(id){
+    var el = document.getElementById(id);
+    if (el) return el;
+    if (!_missingSeen[id]){ _missingSeen[id] = 1; console.warn("[dom] 缺少元素 #" + id); }
+    return SAFE_EL;
+  }
   function esc(s){
     return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;")
       .replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
@@ -6422,17 +6443,14 @@
     // 「日志」这种取反开关会开了又关，看起来像点了没反应。
     if (!boot.bound){
       boot.bound = true;
-      bindCopy();
-      fillViewSelects();
-      bindRank();
-      bindRules();
-      bindAnTiles();
-      bindSites();
-      bindApps();
-      bindSearch();
-      bindPorts();
-      bindAcl();
-      bindLook();
+      // 逐个隔离：某个绑定拿到 null 不该把整个控制台拖白（整页只卡在加载）。
+      // 失败的那个会以 [boot] 前缀打到控制台，方便一眼定位。
+      [["bindCopy",bindCopy],["fillViewSelects",fillViewSelects],["bindRank",bindRank],
+       ["bindRules",bindRules],["bindAnTiles",bindAnTiles],["bindSites",bindSites],
+       ["bindApps",bindApps],["bindSearch",bindSearch],["bindPorts",bindPorts],
+       ["bindAcl",bindAcl],["bindLook",bindLook]].forEach(function(p){
+        try { p[1](); } catch(e) { console.error("[boot] " + p[0] + " 绑定失败", e); }
+      });
     }
     // 外观先于鉴权拉：登录页的图标和主题色还没登录就得对，
     // 否则每次打开都先闪一下默认蓝再变过来。
