@@ -30,6 +30,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
@@ -1476,20 +1477,8 @@ async fn websocket_tunnel(
     meta: TunnelMeta<'_>,
 ) -> Response<ProxyBody> {
     let TunnelMeta { authority, path_and_query, ua, ip } = meta;
-    let uri = match Uri::builder()
-        .scheme("http")
-        .authority(authority)
-        .path_and_query(path_and_query)
-        .build()
-    {
-        Ok(u) => u,
-        Err(e) => {
-            tracing::warn!(error = %e, "WS 上游 URI 非法");
-            return error_response(&state, cfg, StatusCode::BAD_GATEWAY, "WS 上游地址非法", None);
-        }
-    };
 
-    let tcp = match TcpStream::connect(authority).await {
+    let mut tcp = match TcpStream::connect(authority).await {
         Ok(t) => t,
         Err(e) => {
             return error_response(&state, cfg, StatusCode::BAD_GATEWAY, &format!("WS 连接上游失败: {e}"), Some("ws-connect"))
@@ -1497,107 +1486,137 @@ async fn websocket_tunnel(
     };
     let _ = tcp.set_nodelay(true);
 
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await {
-        Ok(v) => v,
-        Err(e) => {
-            return error_response(&state, cfg, StatusCode::BAD_GATEWAY, &format!("WS 握手失败: {e}"), Some("ws-handshake"))
+    // 手工构造升级请求，绕开 hyper client：它把 101 之后的升级流按普通 body 解析，
+    // 直接报 "connection closed before message completed"，永远拿不到 101。
+    let mut req = format!("GET {path_and_query} HTTP/1.1\r\nHost: {authority}\r\n");
+    for (name, value) in parts.headers.iter() {
+        if name == http::header::HOST || name == http::header::CONTENT_LENGTH {
+            continue;
         }
-    };
-    tokio::spawn(async move {
-        let _ = conn.with_upgrades().await;
-    });
-
-    let mut up_req = Request::builder().method(Method::GET).uri(uri);
-    {
-        let hm = up_req.headers_mut().expect("builder");
-        *hm = parts.headers.clone();
-        hm.insert(
-            HOST,
-            HeaderValue::from_str(authority).unwrap_or(HeaderValue::from_static("localhost")),
-        );
+        if let Ok(v) = value.to_str() {
+            req.push_str(name.as_str());
+            req.push_str(": ");
+            req.push_str(v);
+            req.push_str("\r\n");
+        }
     }
-    let up_req = match up_req.body(Full::new(Bytes::new())) {
-        Ok(r) => r,
-        Err(e) => return error_response(&state, cfg, StatusCode::BAD_REQUEST, &format!("WS 请求构造失败: {e}"), None),
-    };
-
-    let resp = match tokio::time::timeout(Duration::from_secs(10), sender.send_request(up_req)).await {
-        Err(_) => return error_response(&state, cfg, StatusCode::GATEWAY_TIMEOUT, "WS 上游握手超时", Some("ws-timeout")),
-        Ok(Err(e)) => {
-            {
-                tracing::warn!(error = %e, "WS 上游错误");
-                return error_response(&state, cfg, StatusCode::BAD_GATEWAY, "WS 上游连接失败", Some("ws-upstream"));
-            }
-        }
-        Ok(Ok(r)) => r,
-    };
-
-    let status = resp.status();
-    if status != StatusCode::SWITCHING_PROTOCOLS {
-        state.metrics.errors.fetch_add(1, Ordering::Relaxed);
-        state.record_hit(
-            ua,
-            ip,
-            status.as_u16(),
-            crate::stats::ReqDims {
-                route: "",
-                backend: "",
-                host: meta.authority,
-            },
-            0,
-        );
-        let headers = resp.headers().clone();
-        return Response::builder()
-            .status(status)
-            .body(Full::new(Bytes::new()).map_err(|never| match never {}).boxed())
-            .map(|mut r| {
-                *r.headers_mut() = headers;
-                r
-            })
-            .unwrap_or_else(|_| error_response(&state, cfg, StatusCode::BAD_GATEWAY, "WS 上游拒绝升级", None));
+    req.push_str("\r\n");
+    if let Err(e) = tcp.write_all(req.as_bytes()).await {
+        return error_response(&state, cfg, StatusCode::BAD_GATEWAY, &format!("WS 请求发送失败: {e}"), None);
     }
 
-    let mut resp_headers = resp.headers().clone();
-    // hyper 的 client 在 101 时会把 Connection / Upgrade 这两个 hop-by-hop 头摘掉
-    // （它自己接管了 upgrade）。转发给浏览器必须补回来，否则浏览器看到"101 但没有
-    // 升级头"直接判失败——表现就是"网关不返回 101 / 响应标头是空的"。
-    resp_headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
-    resp_headers.insert(http::header::UPGRADE, HeaderValue::from_static("websocket"));
-    let mut resp = resp;
-    let upstream_upgrade = hyper::upgrade::on(&mut resp);
-    state.metrics.ws_upgrades.fetch_add(1, Ordering::Relaxed);
-    state.record_hit(
-        ua,
-        ip,
-        101,
-        crate::stats::ReqDims {
-            route: "",
-            backend: "",
-            host: meta.authority,
-        },
-        0,
-    );
-
-    tokio::spawn(async move {
-        match (client_upgrade.await, upstream_upgrade.await) {
-            (Ok(c), Ok(u)) => {
-                let mut c = TokioIo::new(c);
-                let mut u = TokioIo::new(u);
-                let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
-            }
-            _ => tracing::debug!("WS 升级失败"),
+    // 读到响应头结束（\r\n\r\n）
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 2048];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            return error_response(&state, cfg, StatusCode::GATEWAY_TIMEOUT, "WS 上游握手超时", Some("ws-timeout"));
         }
-    });
+        match tokio::time::timeout(remain, tcp.read(&mut tmp)).await {
+            Err(_) => return error_response(&state, cfg, StatusCode::GATEWAY_TIMEOUT, "WS 上游握手超时", Some("ws-timeout")),
+            Ok(Err(e)) => {
+                return error_response(&state, cfg, StatusCode::BAD_GATEWAY, &format!("WS 上游读取失败: {e}"), None)
+            }
+            Ok(Ok(0)) => {
+                return error_response(&state, cfg, StatusCode::BAD_GATEWAY, "WS 上游断开", Some("ws-upstream"))
+            }
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&tmp[..n]);
+                let Some(pos) = find_subslice(&buf, b"\r\n\r\n") else {
+                    if buf.len() > 64 * 1024 {
+                        return error_response(&state, cfg, StatusCode::BAD_GATEWAY, "WS 响应头过大", None);
+                    }
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                let rest = buf[pos + 4..].to_vec();
+                let status = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(0);
+                if status != 101 {
+                    state.metrics.errors.fetch_add(1, Ordering::Relaxed);
+                    state.record_hit(
+                        ua,
+                        ip,
+                        status,
+                        crate::stats::ReqDims { route: "", backend: "", host: authority },
+                        0,
+                    );
+                    return Response::builder()
+                        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY))
+                        .body(Full::new(Bytes::copy_from_slice(&buf)).map_err(|never| match never {}).boxed())
+                        .unwrap_or_else(|_| error_response(&state, cfg, StatusCode::BAD_GATEWAY, "WS 上游拒绝升级", None));
+                }
 
-    Response::builder()
-        .status(StatusCode::SWITCHING_PROTOCOLS)
-        .body(Full::new(Bytes::new()).map_err(|never| match never {}).boxed())
-        .map(|mut r| {
-            *r.headers_mut() = resp_headers;
-            r
-        })
-        .unwrap_or_else(|_| error_response(&state, cfg, StatusCode::INTERNAL_SERVER_ERROR, "WS 响应构造失败", None))
+                // 101：保留上游头 + 补 Connection/Upgrade（hop-by-hop 由我们负责）
+                let mut resp_headers = http::HeaderMap::new();
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let (k, v) = (k.trim(), v.trim());
+                        if k.is_empty() {
+                            continue;
+                        }
+                        if let (Ok(name), Ok(val)) = (
+                            http::header::HeaderName::from_bytes(k.as_bytes()),
+                            HeaderValue::from_str(v),
+                        ) {
+                            resp_headers.append(name, val);
+                        }
+                    }
+                }
+                resp_headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+                resp_headers.insert(http::header::UPGRADE, HeaderValue::from_static("websocket"));
+
+                state.metrics.ws_upgrades.fetch_add(1, Ordering::Relaxed);
+                state.record_hit(
+                    ua,
+                    ip,
+                    101,
+                    crate::stats::ReqDims { route: "", backend: "", host: authority },
+                    0,
+                );
+
+                tokio::spawn(async move {
+                    let Ok(upgraded) = client_upgrade.await else { return; };
+                    let mut c = TokioIo::new(upgraded);
+                    // 101 之后上游可能立刻发了首个帧，先补给客户端，再双向透传
+                    if !rest.is_empty() && c.write_all(&rest).await.is_err() {
+                        return;
+                    }
+                    // 上游是 tokio 的 TcpStream，本身就是 tokio::io；c 是 TokioIo 包好的升级流。
+                    // 两边都必须是 tokio::io 才能 copy_bidirectional。
+                    let mut t = tcp;
+                    let _ = tokio::io::copy_bidirectional(&mut c, &mut t).await;
+                });
+
+                return Response::builder()
+                    .status(StatusCode::SWITCHING_PROTOCOLS)
+                    .body(Full::new(Bytes::new()).map_err(|never| match never {}).boxed())
+                    .map(|mut r| {
+                        *r.headers_mut() = resp_headers;
+                        r
+                    })
+                    .unwrap_or_else(|_| {
+                        error_response(&state, cfg, StatusCode::INTERNAL_SERVER_ERROR, "WS 响应构造失败", None)
+                    });
+            }
+        }
+    }
 }
+
+/// 在字节流里找子串（用于定位响应头结束的 \r\n\r\n）。
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
 
 // ---------------- 头处理 ----------------
 

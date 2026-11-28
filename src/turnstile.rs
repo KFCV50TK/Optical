@@ -48,6 +48,9 @@ impl Default for TurnstileConfig {
 #[serde(default)]
 pub struct BypassRule {
     pub note: String,
+    /// 空 = 全局（所有受保护 host 适用）；非空 = 只对这一个 host 生效。
+    /// 用它可以做到"status 站的监控探针绕过，别的站不受影响"。
+    pub host: String,
     pub match_mode: crate::rules::MatchMode,
     pub matches: Vec<crate::rules::MatchRule>,
 }
@@ -56,6 +59,7 @@ impl Default for BypassRule {
     fn default() -> Self {
         Self {
             note: String::new(),
+            host: String::new(),
             match_mode: crate::rules::MatchMode::All,
             matches: Vec::new(),
         }
@@ -66,6 +70,10 @@ impl Default for BypassRule {
 pub fn bypassed(cfg: &TurnstileConfig, f: &crate::rules::ReqFacts<'_>) -> bool {
     cfg.bypass.iter().any(|b| {
         if b.matches.is_empty() {
+            return false;
+        }
+        // host 非空时只对这一个 host 生效（不区分大小写）；空则全局
+        if !b.host.trim().is_empty() && !b.host.trim().eq_ignore_ascii_case(f.host) {
             return false;
         }
         match b.match_mode {

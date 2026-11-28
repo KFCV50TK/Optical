@@ -1035,7 +1035,8 @@
                 <select class="rule-sel" id="f-ts-bypass-mode" style="font-weight:400">
                   <option value="all" data-i18n="rl.and">全部满足（AND）</option>
                   <option value="any" data-i18n="rl.or">任一满足（OR）</option>
-                </select></div>
+                </select>
+                <input id="f-ts-bypass-host" placeholder="限定 host（留空=全局）" style="height:28px;border:1px solid var(--line-2);background:var(--panel);color:var(--ink);border-radius:var(--r);padding:0 8px;font-family:var(--mono);font-size:12px;width:210px"></div>
               <div id="ts-bypass"></div>
               <button class="btn btn-sm" id="btn-ts-add-bypass" data-i18n="acl.ts.addbypass">+ 新增条件</button>
             </div>
@@ -4482,7 +4483,9 @@
       $("f-ts-ttl").value = ts.cookie_ttl_secs || 86400;
       var bp0 = (ts.bypass && ts.bypass[0]) || {match_mode:"all", matches:[]};
       state.tsBypassMode = bp0.match_mode || "all";
+      state.tsBypassHost = bp0.host || "";
       state.tsBypass = (bp0.matches || []).slice();
+      if ($("f-ts-bypass-host")) $("f-ts-bypass-host").value = state.tsBypassHost;
     }
     // 绕过条件：单条规则（一个 match_mode + 多条 match），足够覆盖"监控/API 例外"
     if (state.tsBypassMode == null) state.tsBypassMode = "all";
@@ -4501,7 +4504,7 @@
         '<button class="btn btn-sm" data-del-bypass="'+i+'">×</button></div>';
     }).join("") || '<span class="note">'+esc(t("acl.ts.nobypass"))+'</span>';
     box.innerHTML = tsHosts().map(function(h, i){
-      return '<div class="ts-host-row"><input data-th="'+i+'" value="'+esc(h)+'" placeholder="status.example.com">'+
+      return '<div class="ts-host-row"><input data-th="'+i+'" value="'+esc(h)+'" placeholder="example.com">'+
         '<button class="btn btn-sm" data-del-host="'+i+'" title="'+esc(t("rl.remove"))+'">×</button></div>';
     }).join("") || '<span class="note">'+esc(t("acl.ts.empty"))+'</span>';
   }
@@ -4600,15 +4603,16 @@
       c.turnstile.cookie_ttl_secs = Number($("f-ts-ttl").value) || 86400;
       c.turnstile.hosts = tsHosts().filter(function(h){ return h.trim().length > 0; });
       var bmatches = (state.tsBypass || []).filter(function(m){ return (m.value||"").trim(); });
+      var bhost = ($("f-ts-bypass-host") ? $("f-ts-bypass-host").value.trim() : "") || "";
       c.turnstile.bypass = bmatches.length
-        ? [{ note: "bypass", match_mode: state.tsBypassMode || "all", matches: bmatches }]
+        ? [{ note: "bypass", host: bhost, match_mode: state.tsBypassMode || "all", matches: bmatches }]
         : [];
       save(c, t("cf.ts.saved"), this);
     });
     $("btn-ts-add-host").addEventListener("click", function(){ tsHosts().push(""); renderTurnstile(); });
     $("btn-ts-add-bypass").addEventListener("click", function(){
       state.tsBypass = state.tsBypass || []; state.tsBypass.push({kind:"client_ip", name:"", value:""});
-      state.tsLoaded = null; renderTurnstile();
+      renderTurnstile();
     });
     $("f-ts-bypass-mode").addEventListener("change", function(){ state.tsBypassMode = this.value; });
     $("ts-bypass").addEventListener("input", function(ev){
@@ -4616,14 +4620,14 @@
       var k = el.getAttribute("data-bk") || el.getAttribute("data-bn") || el.getAttribute("data-bv");
       if (k == null) return;
       var i = +k, arr = state.tsBypass || [];
-      if (el.getAttribute("data-bk") != null){ arr[i] = arr[i] || {value:""}; arr[i].kind = el.value; state.tsLoaded=null; renderTurnstile(); }
+      if (el.getAttribute("data-bk") != null){ arr[i] = arr[i] || {value:""}; arr[i].kind = el.value; renderTurnstile(); }
       else if (el.getAttribute("data-bn") != null){ arr[i] = arr[i] || {value:""}; arr[i].name = el.value; }
       else { arr[i] = arr[i] || {kind:"client_ip"}; arr[i].value = el.value; }
     });
     $("ts-bypass").addEventListener("click", function(ev){
       var b = ev.target.closest("[data-del-bypass]"); if (!b) return;
       state.tsBypass.splice(+b.getAttribute("data-del-bypass"), 1);
-      state.tsLoaded = null; renderTurnstile();
+      renderTurnstile();
     });
     $("ts-hosts").addEventListener("input", function(ev){
       var el = ev.target.closest("[data-th]"); if (!el) return;
@@ -4632,7 +4636,6 @@
     $("ts-hosts").addEventListener("click", function(ev){
       var b = ev.target.closest("[data-del-host]"); if (!b) return;
       tsHosts().splice(+b.getAttribute("data-del-host"), 1);
-      state.tsLoaded = null;
       renderTurnstile();
     });
 

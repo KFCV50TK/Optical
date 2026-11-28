@@ -660,6 +660,11 @@ impl AppState {
 
     /// 每秒采样：从累计计数算差值，推进环形缓冲。
     pub fn sample_once(&self) -> Sample {
+        // 统计关闭：连采样都停——history 不再增长、不做 delta 计算、不碰锁。
+        // 这才是"省资源"，而不是只在 webui 里把图藏起来。
+        if !self.stats_enabled.load(Ordering::Relaxed) {
+            return Sample::default();
+        }
         let cur = (
             self.metrics.requests.load(Ordering::Relaxed),
             self.metrics.errors.load(Ordering::Relaxed),
