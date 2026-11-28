@@ -486,7 +486,21 @@ pub async fn handle(
     // ---- Cloudflare Turnstile（旋转门）----
     // 按 host 精确拦截，优先级高于 WAF/规则：没通过验证的请求根本不该进入后续链路。
     // 这也是"全局配置里不新增规则"的原因——它不属于规则引擎。
-    if crate::turnstile::host_protected(&cfg.turnstile, &host_str) {
+    // WS 升级必须放行：/socket.io 这类长连接不会走浏览器挑战页流程，
+    // 拿它去弹 Turnstile 只会把 WS 卡死在"200 挑战页"上（wss 直接 fail）。
+    if !is_ws && crate::turnstile::host_protected(&cfg.turnstile, &host_str) {
+        // 绕过条件：监控探针、API、已知客户端等不该被弹验证
+        let ts_facts = crate::rules::ReqFacts {
+            host: &host_str,
+            path: &path,
+            query: query.as_deref().unwrap_or(""),
+            method: parts.method.as_str(),
+            scheme,
+            client_ip: &ip_str,
+            headers: &parts.headers,
+        };
+        let ts_bypass = crate::turnstile::bypassed(&cfg.turnstile, &ts_facts);
+        if !ts_bypass {
         let raw = cookie_value(&parts.headers, crate::turnstile::COOKIE_NAME);
         let passed = crate::turnstile::cookie_valid(
             &cfg.turnstile, &host_str, &raw, crate::storage::now_ms(),
@@ -494,10 +508,20 @@ pub async fn handle(
         if !passed {
             // 验证回调：前端拿到 token 后 POST 到这里
             if path == "/__turnstile__" && parts.method == Method::POST {
-                let tok = body_bytes
+                let body_json = body_bytes
                     .as_deref()
-                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok());
+                let tok = body_json
+                    .as_ref()
                     .and_then(|v| v.get("token").and_then(|t| t.as_str()).map(str::to_owned));
+                // 原地址由挑战页带过来（POST 的 path 是 /__turnstile__，不能拿它当 next，
+                // 否则过测后就停在这个端点上）。只允许站内相对路径，防开放重定向。
+                let next = body_json
+                    .as_ref()
+                    .and_then(|v| v.get("next").and_then(|t| t.as_str()))
+                    .filter(|s| s.starts_with('/') && !s.starts_with("//") && !s.starts_with("/__turnstile__"))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "/".to_string());
                 let ok = match &tok {
                     Some(t) => crate::turnstile::verify(&cfg.turnstile, t, &ip_str).await,
                     None => false,
@@ -510,7 +534,6 @@ pub async fn handle(
                         "{}={}; Path=/; Max-Age={}; SameSite=Lax; HttpOnly",
                         crate::turnstile::COOKIE_NAME, val, cfg.turnstile.cookie_ttl_secs,
                     );
-                    let next = query.as_ref().map(|q| format!("{path}?{q}")).unwrap_or_else(|| path.clone());
                     let payload = serde_json::json!({"ok": true, "next": next}).to_string();
                     let mut resp = Response::builder()
                         .status(StatusCode::OK)
@@ -538,6 +561,7 @@ pub async fn handle(
                 .header(http::header::CACHE_CONTROL, "no-store")
                 .body(Full::new(Bytes::from(html)).map_err(|never| match never {}).boxed())
                 .unwrap_or_else(|_| error_response(&state, &cfg, StatusCode::INTERNAL_SERVER_ERROR, "挑战页构造失败", None));
+        }
         }
     }
 

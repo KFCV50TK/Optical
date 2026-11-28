@@ -365,7 +365,7 @@ pub fn cidr_match(cidr: &str, ip: &str) -> bool {
     }
 }
 
-fn one_match(m: &MatchRule, f: &ReqFacts<'_>) -> bool {
+pub fn one_match(m: &MatchRule, f: &ReqFacts<'_>) -> bool {
     // ALL 不看 value，也不参与 op：它就是"这条规则对所有请求成立"。
     // 放在空值检查之前，否则 value 为空会被判成不匹配。
     if m.kind == MatchKind::All {

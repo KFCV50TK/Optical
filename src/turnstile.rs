@@ -23,6 +23,9 @@ pub struct TurnstileConfig {
     pub secret_key: String,
     /// 受保护的 host，精确匹配，不支持通配
     pub hosts: Vec<String>,
+    /// 绕过条件：命中则不弹挑战页（监控探针、API、长连接、已知客户端等）。
+    /// 直接复用规则引擎的 MatchRule，支持 IP / 网段(CIDR) / UA / 协议 / 参数 / Cookie / 标头。
+    pub bypass: Vec<BypassRule>,
     /// 通过后 cookie 有效期（秒），默认 24 小时
     pub cookie_ttl_secs: u64,
 }
@@ -34,9 +37,42 @@ impl Default for TurnstileConfig {
             site_key: String::new(),
             secret_key: String::new(),
             hosts: Vec::new(),
+            bypass: Vec::new(),
             cookie_ttl_secs: 86_400,
         }
     }
+}
+
+/// 一条绕过条件。match_mode 决定多条之间是 AND 还是 OR。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BypassRule {
+    pub note: String,
+    pub match_mode: crate::rules::MatchMode,
+    pub matches: Vec<crate::rules::MatchRule>,
+}
+
+impl Default for BypassRule {
+    fn default() -> Self {
+        Self {
+            note: String::new(),
+            match_mode: crate::rules::MatchMode::All,
+            matches: Vec::new(),
+        }
+    }
+}
+
+/// 请求是否命中某条绕过条件（命中就跳过旋转门）。
+pub fn bypassed(cfg: &TurnstileConfig, f: &crate::rules::ReqFacts<'_>) -> bool {
+    cfg.bypass.iter().any(|b| {
+        if b.matches.is_empty() {
+            return false;
+        }
+        match b.match_mode {
+            crate::rules::MatchMode::All => b.matches.iter().all(|m| crate::rules::one_match(m, f)),
+            crate::rules::MatchMode::Any => b.matches.iter().any(|m| crate::rules::one_match(m, f)),
+        }
+    })
 }
 
 /// 这个 host 是否需要过旋转门。
@@ -114,7 +150,7 @@ pub fn challenge_page(cfg: &TurnstileConfig, host: &str, next: &str) -> String {
  </div>
 <script>
 function __ok(token){{
-  fetch("/__turnstile__", {{method:"POST", headers:{{"content-type":"application/json"}}, body:JSON.stringify({{token: token}})}})
+  fetch("/__turnstile__", {{method:"POST", headers:{{"content-type":"application/json"}}, body:JSON.stringify({{token: token, next: {next}}})}})
     .then(function(r){{ return r.json(); }})
     .then(function(j){{
       if (j && j.ok) {{ location.replace(j.next || {next}); }}
@@ -202,6 +238,7 @@ mod tests {
             site_key: "site".into(),
             secret_key: "secret".into(),
             hosts: vec!["status.zakoflare.com".into()],
+            bypass: Vec::new(),
             cookie_ttl_secs: 3600,
         }
     }
