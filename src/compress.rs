@@ -34,8 +34,10 @@ pub fn negotiate(accept: &str, cfg: &CompressionConfig) -> Option<Enc> {
     if !cfg.enabled {
         return None;
     }
-    let mut gzip_q = 0.0f32;
-    let mut br_q = 0.0f32;
+    // None 表示没有显式声明；Some(0) 是明确拒绝，不能被通配符覆盖。
+    let mut gzip_q = None;
+    let mut br_q = None;
+    let mut wildcard_q = None;
     for part in accept.split(',') {
         let mut it = part.split(';');
         let name = it.next().unwrap_or("").trim().to_ascii_lowercase();
@@ -46,21 +48,21 @@ pub fn negotiate(accept: &str, cfg: &CompressionConfig) -> Option<Enc> {
         for attr in it {
             let a = attr.trim();
             if let Some(v) = a.strip_prefix("q=").or_else(|| a.strip_prefix("Q=")) {
-                q = v.trim().parse::<f32>().unwrap_or(0.0);
+                q = v.trim().parse::<f32>()
+                    .ok()
+                    .filter(|q| (0.0..=1.0).contains(q))
+                    .unwrap_or(0.0);
             }
         }
         match name.as_str() {
-            // 通配符只在不认识任何具体编码时兜底
-            "*" => {
-                if gzip_q == 0.0 {
-                    gzip_q = q * 0.5;
-                }
-            }
-            "gzip" | "x-gzip" => gzip_q = q,
-            "br" => br_q = q,
+            "*" => wildcard_q = Some(q),
+            "gzip" | "x-gzip" => gzip_q = Some(q),
+            "br" => br_q = Some(q),
             _ => {}
         }
     }
+    let gzip_q = gzip_q.or(wildcard_q).unwrap_or(0.0);
+    let br_q = br_q.or(wildcard_q).unwrap_or(0.0);
     let mut best: Option<(Enc, f32)> = None;
     if cfg.brotli && br_q > 0.0 {
         best = Some((Enc::Brotli, br_q));
@@ -188,6 +190,32 @@ mod tests {
         // gzip 更高就选 gzip，即使 br 在前
         assert_eq!(negotiate("br;q=0.5, gzip;q=0.9", &c), Some(Enc::Gzip));
         assert_eq!(negotiate("gzip;q=0, br;q=0", &c), None);
+    }
+
+    #[test]
+    fn wildcard_never_overrides_an_explicit_rejection() {
+        let c = cfg();
+        for accept in ["gzip;q=0, br;q=0, *;q=1", "*;q=1, gzip;q=0, br;q=0"] {
+            assert_eq!(negotiate(accept, &c), None, "{accept}");
+        }
+    }
+
+    #[test]
+    fn wildcard_applies_to_every_unspecified_enabled_encoding() {
+        let mut c = cfg();
+        assert_eq!(negotiate("gzip;q=0, *;q=0.8", &c), Some(Enc::Brotli));
+        assert_eq!(negotiate("gzip;q=0.5, *;q=0.8", &c), Some(Enc::Brotli));
+        assert_eq!(negotiate("br;q=0.5, *;q=0.8", &c), Some(Enc::Gzip));
+        c.gzip = false;
+        assert_eq!(negotiate("*", &c), Some(Enc::Brotli));
+    }
+
+    #[test]
+    fn invalid_quality_values_are_not_accepted() {
+        let c = cfg();
+        for accept in ["gzip;q=2", "br;q=inf", "gzip;q=-1", "br;q=NaN", "gzip;q=oops"] {
+            assert_eq!(negotiate(accept, &c), None, "{accept}");
+        }
     }
 
     #[test]
