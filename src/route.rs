@@ -122,7 +122,8 @@ pub fn path_matches(prefix: &str, path: &str) -> bool {
         return false;
     }
     // /api 命中 /api、/api/x，不命中 /apix
-    matches!(path.as_bytes().get(prefix.len()), None | Some(b'/') | Some(b'?'))
+    prefix.ends_with('/')
+        || matches!(path.as_bytes().get(prefix.len()), None | Some(b'/') | Some(b'?'))
 }
 
 #[cfg(test)]
@@ -153,6 +154,15 @@ mod tests {
         assert!(path_matches("/api", "/api"));
         assert!(path_matches("/api", "/api/v1"));
         assert!(!path_matches("/api", "/apix"));
+    }
+
+    #[test]
+    fn prefixes_ending_in_slash_match_descendants() {
+        assert!(path_matches("/api/", "/api/"));
+        assert!(path_matches("/api/", "/api/v1"));
+        assert!(path_matches("/api/", "/api/v1/users"));
+        assert!(!path_matches("/api/", "/api"));
+        assert!(!path_matches("/api/", "/apix/v1"));
     }
 
     #[test]

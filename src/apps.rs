@@ -188,7 +188,7 @@ impl AppConfig {
 
 /// 命中哪个动态项目。精确域名优先于 `*`，路径前缀长的优先于短的。
 pub fn pick<'a>(apps: &'a [AppConfig], host: &str, path: &str) -> Option<&'a AppConfig> {
-    let h = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    let h = crate::route::normalize_host(host);
     let mut best: Option<&AppConfig> = None;
     for app in apps.iter().filter(|a| a.enabled) {
         let prefix = if app.path_prefix.trim().is_empty() {
@@ -196,13 +196,13 @@ pub fn pick<'a>(apps: &'a [AppConfig], host: &str, path: &str) -> Option<&'a App
         } else {
             app.path_prefix.as_str()
         };
-        if !path.starts_with(prefix) {
+        if !crate::route::path_matches(prefix, path) {
             continue;
         }
         let host_hit = app
             .hosts
             .iter()
-            .any(|p| p == "*" || p.split(':').next().unwrap_or(p).eq_ignore_ascii_case(&h));
+            .any(|p| p == "*" || crate::route::normalize_host(p) == h);
         if !host_hit {
             continue;
         }
@@ -211,8 +211,8 @@ pub fn pick<'a>(apps: &'a [AppConfig], host: &str, path: &str) -> Option<&'a App
             Some(b) => {
                 let bp = if b.path_prefix.trim().is_empty() { "/" } else { b.path_prefix.as_str() };
                 // 精确域名 > 通配；同类型再比前缀长度
-                let exact_new = !app.hosts.iter().any(|x| x == "*");
-                let exact_old = !b.hosts.iter().any(|x| x == "*");
+                let exact_new = app.hosts.iter().any(|x| x != "*" && crate::route::normalize_host(x) == h);
+                let exact_old = b.hosts.iter().any(|x| x != "*" && crate::route::normalize_host(x) == h);
                 (exact_new && !exact_old) || (exact_new == exact_old && prefix.len() > bp.len())
             }
         };
@@ -676,5 +676,30 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(a.upstream(), "http://127.0.0.1:8081");
+    }
+
+    #[test]
+    fn app_prefix_requires_a_path_boundary() {
+        let apps = vec![AppConfig { path_prefix: "/api".into(), ..Default::default() }];
+        assert!(pick(&apps, "example.com", "/api").is_some());
+        assert!(pick(&apps, "example.com", "/api/users").is_some());
+        assert!(pick(&apps, "example.com", "/apix").is_none());
+    }
+
+    #[test]
+    fn app_hosts_preserve_ipv6_addresses() {
+        let apps = vec![AppConfig { hosts: vec!["[::1]".into()], ..Default::default() }];
+        assert!(pick(&apps, "[::1]:8080", "/").is_some());
+        assert!(pick(&apps, "[::2]:8080", "/").is_none());
+    }
+
+    #[test]
+    fn explicit_host_beats_wildcard_even_in_a_mixed_host_list() {
+        let apps = vec![
+            AppConfig { name: "fallback".into(), ..Default::default() },
+            AppConfig { name: "exact".into(), hosts: vec!["*".into(), "example.com".into()], ..Default::default() },
+        ];
+        assert_eq!(pick(&apps, "example.com:8080", "/").unwrap().name, "exact");
+        assert_eq!(pick(&apps, "other.com", "/").unwrap().name, "fallback");
     }
 }
