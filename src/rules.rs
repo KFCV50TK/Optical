@@ -220,14 +220,29 @@ pub struct TokenAuth {
     pub from_query: bool,
 }
 
+/// 多条条件之间怎么组合：all = 全部满足（AND，默认），any = 满足任一（OR）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MatchMode {
+    #[default]
+    All,
+    Any,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Rule {
     pub name: String,
     pub enabled: bool,
     pub note: String,
+    /// 条件组合方式：all = AND（默认），any = OR
+    pub match_mode: MatchMode,
     pub matches: Vec<MatchRule>,
     pub actions: Actions,
+    /// else 分支：条件**不**满足时应用的动作。None = 没有 else（和以前一样什么都不做）。
+    /// 多条规则各自的 if/else 独立执行，按顺序 merge；想"兜底"就把这条放最后。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub else_actions: Option<Actions>,
 }
 
 impl Default for Rule {
@@ -236,8 +251,10 @@ impl Default for Rule {
             name: String::new(),
             enabled: true,
             note: String::new(),
+            match_mode: MatchMode::All,
             matches: Vec::new(),
             actions: Actions::default(),
+            else_actions: None,
         }
     }
 }
@@ -411,11 +428,18 @@ pub fn resolve(rules: &[Rule], f: &ReqFacts<'_>) -> Resolved {
         if r.matches.is_empty() {
             continue; // 没有条件的规则不生效，否则一条空规则会把全站改掉
         }
-        if !r.matches.iter().all(|m| one_match(m, f)) {
-            continue;
+        let hit = match r.match_mode {
+            MatchMode::All => r.matches.iter().all(|m| one_match(m, f)),
+            MatchMode::Any => r.matches.iter().any(|m| one_match(m, f)),
+        };
+        if hit {
+            out.hit.push(r.name.clone());
+            merge(&mut out.actions, &r.actions);
+        } else if let Some(el) = &r.else_actions {
+            // else 分支：条件不满足时应用。标记为 "名字:else"，排查时一眼看出走的是哪个分支
+            out.hit.push(format!("{}:else", r.name));
+            merge(&mut out.actions, el);
         }
-        out.hit.push(r.name.clone());
-        merge(&mut out.actions, &r.actions);
     }
     out
 }
@@ -540,9 +564,42 @@ mod tests {
             name: "r".into(),
             enabled: true,
             note: String::new(),
+            match_mode: MatchMode::All,
             matches,
             actions,
+            else_actions: None,
         }
+    }
+
+    #[test]
+    fn any_mode_matches_any_condition() {
+        let h = http::HeaderMap::new();
+        let f = facts(&h);
+        let mut r = rule(
+            vec![
+                m(MatchKind::Path, MatchOp::Prefix, "/nope"),
+                m(MatchKind::Path, MatchOp::Prefix, "/static"),
+            ],
+            Actions { upstream_port: Some(1), ..Default::default() },
+        );
+        r.match_mode = MatchMode::Any;
+        let out = resolve(&[r], &f);
+        assert_eq!(out.hit, vec!["r"], "OR 模式：任一条满足即命中");
+        assert_eq!(out.actions.upstream_port, Some(1));
+    }
+
+    #[test]
+    fn else_branch_applies_when_conditions_miss() {
+        let h = http::HeaderMap::new();
+        let f = facts(&h);
+        let mut r = rule(
+            vec![m(MatchKind::Path, MatchOp::Prefix, "/nope")],
+            Actions { upstream_port: Some(1), ..Default::default() },
+        );
+        r.else_actions = Some(Actions { upstream_port: Some(2), ..Default::default() });
+        let out = resolve(&[r], &f);
+        assert_eq!(out.hit, vec!["r:else"], "不满足条件时走 else 分支");
+        assert_eq!(out.actions.upstream_port, Some(2));
     }
 
     fn m(kind: MatchKind, op: MatchOp, value: &str) -> MatchRule {
