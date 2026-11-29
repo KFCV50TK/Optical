@@ -237,7 +237,10 @@ pub async fn verify(group: &TurnstileGroup, token: &str, remote_ip: &str) -> boo
         urlenc(remote_ip)
     );
     match post_form("https://challenges.cloudflare.com/turnstile/v0/siteverify", &body).await {
-        Ok(text) => text.contains("\"success\":true") || text.contains("\"success\": true"),
+        Ok(text) => {
+            tracing::debug!(resp = %text, "turnstile siteverify 响应");
+            text.contains("\"success\":true") || text.contains("\"success\": true")
+        }
         Err(e) => {
             tracing::warn!(error = %e, "turnstile siteverify 失败");
             false
