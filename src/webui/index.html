@@ -363,6 +363,9 @@
   .mrow input[data-path$=".value"]{flex:1}
   .agrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(268px,1fr));gap:8px 14px;margin-bottom:8px}
   .af{display:flex;flex-direction:column;gap:3px;font-size:11.5px;color:var(--ink-2)}
+  .ts-group-row{display:flex;gap:10px;align-items:center;padding:8px 10px;border:1px solid var(--line);border-radius:var(--r);margin-bottom:6px}
+  .ts-group-row b{font-size:13px}
+  .ts-group-edit{border:1px solid var(--line-2);border-radius:var(--r);padding:10px;margin-bottom:8px;background:var(--panel-2,var(--panel))}
   .ts-host-block{border:1px solid var(--line);border-radius:var(--r);padding:8px 10px;margin-bottom:8px}
   .ts-host-row{display:flex;gap:8px;align-items:center;margin:6px 0}
   .ts-host-row input{flex:1;min-width:0;height:28px;border:1px solid var(--line-2);background:var(--panel);color:var(--ink);border-radius:var(--r);padding:0 8px;font-family:var(--mono);font-size:12px}
@@ -1023,13 +1026,11 @@
                 <select id="f-ts-enabled"><option value="0">false</option><option value="1">true</option></select></div>
               <div class="field"><label data-i18n="cf.ts.ttl">Cookie 有效期（秒）</label>
                 <input type="number" id="f-ts-ttl" min="60" step="60"></div>
-              <div class="field wide"><label>site_key</label><input type="text" id="f-ts-site" autocomplete="off"></div>
-              <div class="field wide"><label>secret_key</label><input type="password" id="f-ts-secret" autocomplete="new-password"></div>
             </div>
             <div style="margin-top:10px">
-              <div class="rule-label" data-i18n="acl.ts.hosts">受保护 host（精确匹配，不支持通配）</div>
-              <div id="ts-hosts"></div>
-              <button class="btn btn-sm" id="btn-ts-add-host" data-i18n="acl.ts.addhost">+ 新增 host</button>
+              <div class="rule-label">密钥组（一组密钥最多绑 10 个 host）</div>
+              <div id="ts-groups"></div>
+              <button class="btn btn-sm" id="btn-ts-add-group">+ 新增密钥组</button>
             </div>
           </div>
         </div>
@@ -4461,47 +4462,62 @@
     return true;
   }
 
-  function tsHosts(){ return state.tsHosts || (state.tsHosts = []); }
+  function tsGroups(){ return state.tsGroups || (state.tsGroups = []); }
   function renderTurnstile(){
-    var box = $("ts-hosts"); if (!box) return;
+    var box = $("ts-groups"); if (!box) return;
     var ts = (state.cfg && state.cfg.turnstile) || {};
-    var key = (ts.site_key||"") + "|" + JSON.stringify(ts.hosts||[]);
+    var key = JSON.stringify(ts.groups||[]);
     if (state.tsLoaded !== key){
-      state.tsHosts = (ts.hosts||[]).map(function(h){
-        var bp = (h.bypass && h.bypass[0]) || {};
-        return { host: h.host||"", mode: bp.match_mode||"all", matches: (bp.matches||[]).slice() };
-      });
+      state.tsGroups = JSON.parse(key);
       state.tsLoaded = key;
+      state.tsEdit = -1;
       $("f-ts-enabled").value = ts.enabled ? "1" : "0";
-      $("f-ts-site").value = ts.site_key || "";
-      $("f-ts-secret").value = ts.secret_key || "";
       $("f-ts-ttl").value = ts.cookie_ttl_secs || 86400;
     }
     var KINDS = ["ua","client_ip","scheme","query","cookie","header","method","host","path"];
-    box.innerHTML = tsHosts().map(function(e, i){
-      var rows = (e.matches||[]).map(function(m, j){
-        var needName = m.kind === "header" || m.kind === "cookie";
-        return '<div class="ts-host-row" style="padding-left:16px">'+
-          '<select class="rule-sel" data-bk="'+i+'_'+j+'">'+
-            KINDS.map(function(k){ return '<option value="'+k+'"'+(m.kind===k?' selected':'')+'>'+esc(t("mk."+k)||k)+'</option>'; }).join("")+
-          '</select>'+
-          '<input data-bn="'+i+'_'+j+'" value="'+esc(m.name||"")+'" placeholder="name" style="flex:0 0 90px'+(needName?'':';display:none')+'">'+
-          '<input data-bv="'+i+'_'+j+'" value="'+esc(m.value||"")+'" placeholder="'+esc(t("rl.value"))+'" style="flex:1">'+
-          '<button class="btn btn-sm" data-del-bypass="'+i+'_'+j+'">×</button></div>';
-      }).join("");
+    function bypassRow(i, j, k, m){
+      var needName = m.kind === "header" || m.kind === "cookie";
+      return '<div class="ts-host-row" style="padding-left:20px">'+
+        '<select class="rule-sel" data-bk="'+i+'_'+j+'_'+k+'">'+
+          KINDS.map(function(x){ return '<option value="'+x+'"'+(m.kind===x?' selected':'')+'>'+esc(t("mk."+x)||x)+'</option>'; }).join("")+
+        '</select>'+
+        '<input data-bn="'+i+'_'+j+'_'+k+'" value="'+esc(m.name||"")+'" placeholder="name" style="flex:0 0 80px'+(needName?'':';display:none')+'">'+
+        '<input data-bv="'+i+'_'+j+'_'+k+'" value="'+esc(m.value||"")+'" placeholder="'+esc(t("rl.value"))+'" style="flex:1">'+
+        '<button class="btn btn-sm" data-del-bypass="'+i+'_'+j+'_'+k+'">×</button></div>';
+    }
+    function hostBlock(i, j, h){
+      var bp = (h.bypass && h.bypass[0]) || {matches:[]};
+      var rows = (bp.matches||[]).map(function(m, k){ return bypassRow(i, j, k, m); }).join("");
       return '<div class="ts-host-block">'+
-        '<div class="ts-host-row"><input data-th="'+i+'" value="'+esc(e.host||"")+'" placeholder="example.com">'+
-          '<button class="btn btn-sm" data-del-host="'+i+'" title="'+esc(t("rl.remove"))+'">×</button></div>'+
-        '<div class="rule-label" style="display:flex;align-items:center;gap:8px;font-size:11.5px;padding-left:2px">'+
-          esc(t("acl.ts.bypass"))+
-          '<select class="rule-sel" data-hm="'+i+'">'+
-            '<option value="all"'+(e.mode!=="any"?" selected":"")+'>'+esc(t("rl.and"))+'</option>'+
-            '<option value="any"'+(e.mode==="any"?" selected":"")+'>'+esc(t("rl.or"))+'</option>'+
-          '</select></div>'+
-        (rows || '<span class="note" style="padding-left:16px">'+esc(t("acl.ts.nobypass"))+'</span>')+
-        '<button class="btn btn-sm" data-add-bypass="'+i+'" style="margin:4px 0 0 16px">'+esc(t("acl.ts.addbypass"))+'</button>'+
+        '<div class="ts-host-row"><input data-th="'+i+'_'+j+'" value="'+esc(h.host||"")+'" placeholder="example.com">'+
+          '<button class="btn btn-sm" data-del-host="'+i+'_'+j+'">×</button></div>'+
+        (rows || '<span class="note" style="padding-left:20px">'+esc(t("acl.ts.nobypass"))+'</span>')+
+        '<button class="btn btn-sm" data-add-bypass="'+i+'_'+j+'" style="margin:4px 0 0 20px">'+esc(t("acl.ts.addbypass"))+'</button>'+
+      '</div>';
+    }
+    box.innerHTML = tsGroups().map(function(g, i){
+      if (state.tsEdit === i){
+        var hosts = (g.hosts||[]).map(function(h, j){ return hostBlock(i, j, h); }).join("");
+        return '<div class="ts-group-edit">'+
+          '<div class="ts-host-row"><input data-gn="'+i+'" value="'+esc(g.name||"")+'" placeholder="组名（如 example.com）"></div>'+
+          '<div class="ts-host-row"><input data-gs="'+i+'" value="'+esc(g.site_key||"")+'" placeholder="site_key"></div>'+
+          '<div class="ts-host-row"><input data-gk="'+i+'" type="password" value="'+esc(g.secret_key||"")+'" placeholder="secret_key" autocomplete="new-password"></div>'+
+          '<div class="rule-label" style="margin-top:8px">受保护 host</div>'+
+          hosts+
+          '<div style="display:flex;gap:8px;align-items:center;margin-top:6px">'+
+            '<button class="btn btn-sm" data-add-host="'+i+'">'+esc(t("acl.ts.addhost"))+'</button>'+
+            '<span style="flex:1"></span>'+
+            '<button class="btn btn-sm btn-primary" data-done="'+i+'">完成</button></div>'+
         '</div>';
-    }).join("") || '<span class="note">'+esc(t("acl.ts.empty"))+'</span>';
+      }
+      return '<div class="ts-group-row">'+
+        '<b>'+esc(g.name||"(未命名)")+'</b>'+
+        '<span class="note">'+((g.hosts||[]).length)+' host</span>'+
+        '<span class="mono" style="font-size:11px;color:var(--ink-3)">'+esc((g.site_key||"").slice(0,16))+'…</span>'+
+        '<span style="flex:1"></span>'+
+        '<button class="btn btn-sm" data-edit="'+i+'">编辑</button>'+
+        '<button class="btn btn-sm" data-del-group="'+i+'">×</button></div>';
+    }).join("") || '<span class="note">还没有密钥组，点下面新增（每组一对密钥，最多绑 10 个 host）</span>';
   }
 
   function renderAcl(){
@@ -4593,48 +4609,63 @@
       var c = clone();
       c.turnstile = c.turnstile || {};
       c.turnstile.enabled = $("f-ts-enabled").value === "1";
-      c.turnstile.site_key = $("f-ts-site").value.trim();
-      c.turnstile.secret_key = $("f-ts-secret").value.trim();
       c.turnstile.cookie_ttl_secs = Number($("f-ts-ttl").value) || 86400;
-      // 每个 host 带自己的绕过条件：某个 host 的例外不会泼到别的 host
-      c.turnstile.hosts = tsHosts()
-        .filter(function(e){ return (e.host||"").trim(); })
-        .map(function(e){
-          var ms = (e.matches||[]).filter(function(m){ return (m.value||"").trim(); });
-          return { host: e.host.trim(), bypass: ms.length ? [{ note:"", match_mode: e.mode||"all", matches: ms }] : [] };
-        });
+      c.turnstile.groups = tsGroups()
+        .map(function(g){
+          return {
+            name: g.name || "", site_key: g.site_key || "", secret_key: g.secret_key || "",
+            hosts: (g.hosts||[]).filter(function(h){ return (h.host||"").trim(); }).map(function(h){
+              var bp = (h.bypass && h.bypass[0]) || {};
+              var ms = (bp.matches||[]).filter(function(m){ return (m.value||"").trim(); });
+              return { host: h.host.trim(), bypass: ms.length ? [{ note:"", match_mode: bp.match_mode||"all", matches: ms }] : [] };
+            })
+          };
+        })
+        .filter(function(g){ return (g.site_key||"").trim() || g.hosts.length; });
       save(c, t("cf.ts.saved"), this);
     });
-    $("btn-ts-add-host").addEventListener("click", function(){
-      tsHosts().push({host:"", mode:"all", matches:[]});
+    $("btn-ts-add-group").addEventListener("click", function(){
+      tsGroups().push({name:"", site_key:"", secret_key:"", hosts:[]});
+      state.tsEdit = tsGroups().length - 1;
       renderTurnstile();
     });
-    $("ts-hosts").addEventListener("input", function(ev){
-      var el = ev.target, arr = tsHosts();
-      var th = el.getAttribute("data-th"), hm = el.getAttribute("data-hm");
-      var k = el.getAttribute("data-bk") || el.getAttribute("data-bn") || el.getAttribute("data-bv");
-      if (th != null){ arr[+th].host = el.value; return; }
-      if (hm != null){ arr[+hm].mode = el.value; return; }
+    $("ts-groups").addEventListener("input", function(ev){
+      var el = ev.target, G = tsGroups();
+      var gn = el.getAttribute("data-gn"), gs = el.getAttribute("data-gs"), gk = el.getAttribute("data-gk");
+      if (gn != null){ G[+gn].name = el.value; return; }
+      if (gs != null){ G[+gs].site_key = el.value; return; }
+      if (gk != null){ G[+gk].secret_key = el.value; return; }
+      var th = el.getAttribute("data-th");
+      if (th != null){ var p0 = th.split("_"); G[+p0[0]].hosts[+p0[1]].host = el.value; return; }
+      var bk = el.getAttribute("data-bk"), bn = el.getAttribute("data-bn"), bv = el.getAttribute("data-bv");
+      var k = bk != null ? bk : (bn != null ? bn : bv);
       if (k == null) return;
-      var q = k.split("_"), i = +q[0], j = +q[1];
-      arr[i].matches[j] = arr[i].matches[j] || {kind:"ua", name:"", value:""};
-      var m = arr[i].matches[j];
-      if (el.getAttribute("data-bk") != null){ m.kind = el.value; renderTurnstile(); }
-      else if (el.getAttribute("data-bn") != null){ m.name = el.value; }
+      var q = k.split("_"), i = +q[0], j = +q[1], idx = +q[2];
+      var h = G[i].hosts[j];
+      if (!h.bypass || !h.bypass[0]) h.bypass = [{note:"", match_mode:"all", matches:[]}];
+      var ms = h.bypass[0].matches;
+      ms[idx] = ms[idx] || {kind:"ua", name:"", value:""};
+      var m = ms[idx];
+      if (bk != null){ m.kind = el.value; renderTurnstile(); }
+      else if (bn != null){ m.name = el.value; }
       else { m.value = el.value; }
     });
-    $("ts-hosts").addEventListener("click", function(ev){
-      var b;
-      if ((b = ev.target.closest("[data-del-host]"))){
-        tsHosts().splice(+b.getAttribute("data-del-host"), 1); renderTurnstile(); return;
-      }
+    $("ts-groups").addEventListener("click", function(ev){
+      var b, p;
+      if ((b = ev.target.closest("[data-edit]"))){ state.tsEdit = +b.getAttribute("data-edit"); renderTurnstile(); return; }
+      if ((b = ev.target.closest("[data-done]"))){ state.tsEdit = -1; renderTurnstile(); return; }
+      if ((b = ev.target.closest("[data-del-group]"))){ tsGroups().splice(+b.getAttribute("data-del-group"), 1); state.tsEdit = -1; renderTurnstile(); return; }
+      if ((b = ev.target.closest("[data-add-host]"))){ tsGroups()[+b.getAttribute("data-add-host")].hosts.push({host:"", bypass:[]}); renderTurnstile(); return; }
+      if ((b = ev.target.closest("[data-del-host]"))){ p = b.getAttribute("data-del-host").split("_"); tsGroups()[+p[0]].hosts.splice(+p[1], 1); renderTurnstile(); return; }
       if ((b = ev.target.closest("[data-add-bypass]"))){
-        var i = +b.getAttribute("data-add-bypass");
-        tsHosts()[i].matches.push({kind:"ua", name:"", value:""}); renderTurnstile(); return;
+        p = b.getAttribute("data-add-bypass").split("_");
+        var h = tsGroups()[+p[0]].hosts[+p[1]];
+        if (!h.bypass || !h.bypass[0]) h.bypass = [{note:"", match_mode:"all", matches:[]}];
+        h.bypass[0].matches.push({kind:"ua", name:"", value:""}); renderTurnstile(); return;
       }
       if ((b = ev.target.closest("[data-del-bypass]"))){
-        var q = b.getAttribute("data-del-bypass").split("_");
-        tsHosts()[+q[0]].matches.splice(+q[1], 1); renderTurnstile(); return;
+        p = b.getAttribute("data-del-bypass").split("_");
+        tsGroups()[+p[0]].hosts[+p[1]].bypass[0].matches.splice(+p[2], 1); renderTurnstile(); return;
       }
     });
 

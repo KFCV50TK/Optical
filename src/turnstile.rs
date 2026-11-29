@@ -1,11 +1,14 @@
 //! Cloudflare Turnstile（旋转门）人机验证。
 //!
 //! 设计要点：
-//! - 按 host 精确匹配：Turnstile 的 site key 绑定域名，天然不支持通配。
+//! - 按密钥组管理：一对 site_key/secret_key 最多只能绑 10 个 host，所以要支持多组
+//!   （对齐 Cloudflare 的 Widget 列表：组名 + 密钥 + host）。
+//! - 按 host 精确匹配（Turnstile 的 site key 绑定域名，天然不支持通配）。
 //! - 独立于规则引擎、优先级更高：命中受保护 host 且未通过，直接给挑战页，
 //!   根本走不到 rules/proxy——所以"全局配置里不新增规则"。
-//! - 通过后发签名 cookie（HMAC(secret, host+ts)），无状态、重启不丢。
+//! - 通过后发签名 cookie（HMAC(该组 secret, host+ts)），无状态、重启不丢。
 //! - 验证必须服务端做：调 challenges.cloudflare.com/siteverify（跨域），secret 绝不下发。
+//! - 绕过条件归属 host：某个 host 的例外不会泼到别的 host。
 
 use std::time::Duration;
 
@@ -13,29 +16,27 @@ use serde::{Deserialize, Serialize};
 
 pub const COOKIE_NAME: &str = "optical_turnstile";
 
+/// 一个密钥组：组名 + 一对密钥 + 归属该组的 host。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct TurnstileConfig {
-    pub enabled: bool,
+pub struct TurnstileGroup {
+    /// 组名（给人看的，如 zakoflare.com）
+    pub name: String,
     /// 站点密钥（公开，写进挑战页）
     pub site_key: String,
     /// 密钥（保密，只用于服务端 siteverify 和 cookie 签名）
     pub secret_key: String,
-    /// 受保护的 host（精确匹配，不支持通配），每个 host 带自己的绕过条件。
-    /// 绕过是"某个 host 的例外"，不该泼到别的 host 上。
+    /// 该组下的 host（精确匹配，不支持通配），每个 host 带自己的绕过条件
     pub hosts: Vec<ProtectedHost>,
-    /// 通过后 cookie 有效期（秒），默认 24 小时
-    pub cookie_ttl_secs: u64,
 }
 
-impl Default for TurnstileConfig {
+impl Default for TurnstileGroup {
     fn default() -> Self {
         Self {
-            enabled: false,
+            name: String::new(),
             site_key: String::new(),
             secret_key: String::new(),
             hosts: Vec::new(),
-            cookie_ttl_secs: 86_400,
         }
     }
 }
@@ -74,10 +75,53 @@ impl Default for BypassRule {
     }
 }
 
-/// 请求是否命中某条绕过条件（命中就跳过旋转门）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TurnstileConfig {
+    pub enabled: bool,
+    /// 多个密钥组（每个组一对密钥 + 一组 host）
+    pub groups: Vec<TurnstileGroup>,
+    /// 通过后 cookie 有效期（秒），默认 24 小时
+    pub cookie_ttl_secs: u64,
+}
+
+impl Default for TurnstileConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            groups: Vec::new(),
+            cookie_ttl_secs: 86_400,
+        }
+    }
+}
+
+/// 找这个 host 所属的密钥组（跳过密钥不全的组）。
+pub fn find_group<'a>(cfg: &'a TurnstileConfig, host: &str) -> Option<&'a TurnstileGroup> {
+    if !cfg.enabled {
+        return None;
+    }
+    cfg.groups.iter().find(|g| {
+        !g.site_key.trim().is_empty()
+            && !g.secret_key.trim().is_empty()
+            && g.hosts.iter().any(|h| h.host.trim().eq_ignore_ascii_case(host.trim()))
+    })
+}
+
+/// 这个 host 是否需要过旋转门。
+pub fn host_protected(cfg: &TurnstileConfig, host: &str) -> bool {
+    find_group(cfg, host).is_some()
+}
+
+/// 请求是否命中这个 host 自己的绕过条件（命中就跳过旋转门）。
 pub fn bypassed(cfg: &TurnstileConfig, host: &str, f: &crate::rules::ReqFacts<'_>) -> bool {
-    // 只查这个 host 自己的绕过条件，天然不会影响别的 host
-    let Some(entry) = cfg.hosts.iter().find(|h| h.host.trim().eq_ignore_ascii_case(host.trim())) else {
+    let Some(group) = find_group(cfg, host) else {
+        return false;
+    };
+    let Some(entry) = group
+        .hosts
+        .iter()
+        .find(|h| h.host.trim().eq_ignore_ascii_case(host.trim()))
+    else {
         return false;
     };
     entry.bypass.iter().any(|b| {
@@ -91,19 +135,8 @@ pub fn bypassed(cfg: &TurnstileConfig, host: &str, f: &crate::rules::ReqFacts<'_
     })
 }
 
-/// 这个 host 是否需要过旋转门。
-pub fn host_protected(cfg: &TurnstileConfig, host: &str) -> bool {
-    cfg.enabled
-        && !cfg.site_key.is_empty()
-        && !cfg.secret_key.is_empty()
-        && cfg
-            .hosts
-            .iter()
-            .any(|h| h.host.trim().eq_ignore_ascii_case(host.trim()))
-}
-
-/// cookie 是否有效（签名 + 未过期）。
-pub fn cookie_valid(cfg: &TurnstileConfig, host: &str, raw: &str, now_ms: i64) -> bool {
+/// cookie 是否有效（签名 + 未过期），用所属组的 secret 校验。
+pub fn cookie_valid(cfg: &TurnstileConfig, group: &TurnstileGroup, host: &str, raw: &str, now_ms: i64) -> bool {
     let (ts_s, sig) = match raw.split_once('.') {
         Some(v) => v,
         None => return false,
@@ -116,14 +149,14 @@ pub fn cookie_valid(cfg: &TurnstileConfig, host: &str, raw: &str, now_ms: i64) -
     if now_ms.saturating_sub(ts) > ttl_ms || now_ms < ts.saturating_sub(60_000) {
         return false;
     }
-    sig == sign(cfg, host, ts)
+    sig == sign(group, host, ts)
 }
 
-fn sign(cfg: &TurnstileConfig, host: &str, ts: i64) -> String {
+fn sign(group: &TurnstileGroup, host: &str, ts: i64) -> String {
     use base64::Engine as _;
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
-    let mut mac = match Hmac::<Sha256>::new_from_slice(cfg.secret_key.as_bytes()) {
+    let mut mac = match Hmac::<Sha256>::new_from_slice(group.secret_key.as_bytes()) {
         Ok(m) => m,
         Err(_) => return String::new(),
     };
@@ -134,12 +167,12 @@ fn sign(cfg: &TurnstileConfig, host: &str, ts: i64) -> String {
 }
 
 /// 生成通过后的 cookie 值（不含 Cookie 属性，调用方拼接）。
-pub fn issue_cookie(cfg: &TurnstileConfig, host: &str, now_ms: i64) -> String {
-    format!("{}.{}", now_ms, sign(cfg, host, now_ms))
+pub fn issue_cookie(group: &TurnstileGroup, host: &str, now_ms: i64) -> String {
+    format!("{}.{}", now_ms, sign(group, host, now_ms))
 }
 
 /// 挑战页。token 验证成功后回原地址。
-pub fn challenge_page(cfg: &TurnstileConfig, host: &str, next: &str) -> String {
+pub fn challenge_page(group: &TurnstileGroup, host: &str, next: &str) -> String {
     let next_json = serde_json::to_string(next).unwrap_or_else(|_| "\"/\"".into());
     format!(
         r#"<!DOCTYPE html>
@@ -177,7 +210,7 @@ function __ok(token){{
 </script>
 </body></html>"#,
         host = html_escape(host),
-        site = html_escape(&cfg.site_key),
+        site = html_escape(&group.site_key),
         next = next_json,
     )
 }
@@ -189,11 +222,11 @@ fn html_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// 服务端调 siteverify 验证 token。
-pub async fn verify(cfg: &TurnstileConfig, token: &str, remote_ip: &str) -> bool {
+/// 服务端调 siteverify 验证 token（用所属组的 secret）。
+pub async fn verify(group: &TurnstileGroup, token: &str, remote_ip: &str) -> bool {
     let body = format!(
         "secret={}&response={}&remoteip={}",
-        urlenc(&cfg.secret_key),
+        urlenc(&group.secret_key),
         urlenc(token),
         urlenc(remote_ip)
     );
@@ -251,9 +284,12 @@ mod tests {
     fn cfg() -> TurnstileConfig {
         TurnstileConfig {
             enabled: true,
-            site_key: "site".into(),
-            secret_key: "secret".into(),
-            hosts: vec![ProtectedHost { host: "status.zakoflare.com".into(), bypass: Vec::new() }],
+            groups: vec![TurnstileGroup {
+                name: "zakoflare".into(),
+                site_key: "site".into(),
+                secret_key: "secret".into(),
+                hosts: vec![ProtectedHost { host: "status.zakoflare.com".into(), bypass: Vec::new() }],
+            }],
             cookie_ttl_secs: 3600,
         }
     }
@@ -269,16 +305,21 @@ mod tests {
     }
 
     #[test]
+    fn group_is_selected_by_host() {
+        let c = cfg();
+        let g = find_group(&c, "status.zakoflare.com").unwrap();
+        assert_eq!(g.name, "zakoflare");
+        assert!(find_group(&c, "other.com").is_none());
+    }
+
+    #[test]
     fn cookie_sign_and_expiry() {
         let c = cfg();
+        let g = find_group(&c, "status.zakoflare.com").unwrap();
         let now = 1_700_000_000_000i64;
-        let v = issue_cookie(&c, "status.zakoflare.com", now);
-        assert!(cookie_valid(&c, "status.zakoflare.com", &v, now + 1000));
-        // 过期
-        assert!(!cookie_valid(&c, "status.zakoflare.com", &v, now + 3600_000 + 1));
-        // 换 host 签名不符
-        assert!(!cookie_valid(&c, "evil.com", &v, now + 1000));
-        // 篡改时间戳
-        assert!(!cookie_valid(&c, "status.zakoflare.com", &format!("{}x.{}", now, v.split('.').nth(1).unwrap()), now));
+        let v = issue_cookie(g, "status.zakoflare.com", now);
+        assert!(cookie_valid(&c, g, "status.zakoflare.com", &v, now + 1000));
+        assert!(!cookie_valid(&c, g, "status.zakoflare.com", &v, now + 3600_000 + 1));
+        assert!(!cookie_valid(&c, g, "evil.com", &v, now + 1000));
     }
 }

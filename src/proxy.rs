@@ -489,7 +489,9 @@ pub async fn handle(
     // 这也是"全局配置里不新增规则"的原因——它不属于规则引擎。
     // WS 升级必须放行：/socket.io 这类长连接不会走浏览器挑战页流程，
     // 拿它去弹 Turnstile 只会把 WS 卡死在"200 挑战页"上（wss 直接 fail）。
-    if !is_ws && crate::turnstile::host_protected(&cfg.turnstile, &host_str) {
+    if !is_ws {
+        // 按 host 找它所属的密钥组：一对密钥最多绑 10 个 host，多域名就得多组
+        if let Some(ts_group) = crate::turnstile::find_group(&cfg.turnstile, &host_str) {
         // 绕过条件：监控探针、API、已知客户端等不该被弹验证
         let ts_facts = crate::rules::ReqFacts {
             host: &host_str,
@@ -504,7 +506,7 @@ pub async fn handle(
         if !ts_bypass {
         let raw = cookie_value(&parts.headers, crate::turnstile::COOKIE_NAME);
         let passed = crate::turnstile::cookie_valid(
-            &cfg.turnstile, &host_str, &raw, crate::storage::now_ms(),
+            &cfg.turnstile, ts_group, &host_str, &raw, crate::storage::now_ms(),
         );
         if !passed {
             // 验证回调：前端拿到 token 后 POST 到这里
@@ -524,12 +526,12 @@ pub async fn handle(
                     .map(str::to_owned)
                     .unwrap_or_else(|| "/".to_string());
                 let ok = match &tok {
-                    Some(t) => crate::turnstile::verify(&cfg.turnstile, t, &ip_str).await,
+                    Some(t) => crate::turnstile::verify(ts_group, t, &ip_str).await,
                     None => false,
                 };
                 if ok {
                     let val = crate::turnstile::issue_cookie(
-                        &cfg.turnstile, &host_str, crate::storage::now_ms(),
+                        ts_group, &host_str, crate::storage::now_ms(),
                     );
                     let ck = format!(
                         "{}={}; Path=/; Max-Age={}; SameSite=Lax; HttpOnly",
@@ -555,13 +557,14 @@ pub async fn handle(
             }
             // 挑战页
             let next = query.as_ref().map(|q| format!("{path}?{q}")).unwrap_or_else(|| path.clone());
-            let html = crate::turnstile::challenge_page(&cfg.turnstile, &host_str, &next);
+            let html = crate::turnstile::challenge_page(ts_group, &host_str, &next);
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/html; charset=utf-8")
                 .header(http::header::CACHE_CONTROL, "no-store")
                 .body(Full::new(Bytes::from(html)).map_err(|never| match never {}).boxed())
                 .unwrap_or_else(|_| error_response(&state, &cfg, StatusCode::INTERNAL_SERVER_ERROR, "挑战页构造失败", None));
+        }
         }
         }
     }
