@@ -205,7 +205,13 @@ function __ok(token){{
       if (j && j.ok) {{ location.replace(j.next || {next}); }}
       else {{ document.getElementById("msg").textContent = "验证未通过，请重试"; }}
     }})
-    .catch(function(){{ document.getElementById("msg").textContent = "网络错误，请重试"; }});
+    .catch(function(){{
+      // 到这里往往是"验证其实成功了、cookie 也下发了"，只是读响应或跳转被打断。
+      // 说"网络错误"会让用户怀疑自己——改成"已完成，正在刷新"，并直接 reload：
+      // cookie 在的话刷新就通了，不在也只是重新弹一次验证，不会更糟。
+      document.getElementById("msg").textContent = "验证已完成，正在刷新…";
+      setTimeout(function(){{ location.reload(); }}, 600);
+    }});
 }}
 </script>
 </body></html>"#,
